@@ -19,7 +19,7 @@ Parameters:
     Type: String
     Description: "The Amazon Control Tower Log Archive Account ID that will be configured with an S3 Bucket for the storing of centralised findings."
     AllowedPattern: '^[0-9]{12}$'
-    ConstraintDescription: "TThis must be a 12 character string."
+    ConstraintDescription: "This must be a 12 character string."
     MinLength: 12
     MaxLength: 12
   S3SourceBucket:
@@ -37,6 +37,11 @@ Resources:
     Type: Custom::EnableGuardDuty
     Properties:
       ServiceToken: !GetAtt LambdaEnableGuardDuty.Arn
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: "/aws/lambda/Lambda-Enable-GuardDuty"
+      RetentionInDays: 90
   LambdaEnableGuardDuty:
     Type: AWS::Lambda::Function
     Properties:
@@ -49,7 +54,7 @@ Resources:
       FunctionName: Lambda-Enable-GuardDuty
       Handler: index.lambda_handler
       Role: !GetAtt LambdaRoleEnableGuardDuty.Arn
-      Runtime: python3.9
+      Runtime: python3.12
       MemorySize: 256
       Timeout: 600
       Environment:
@@ -59,6 +64,8 @@ Resources:
             ROLE_TO_ASSUME: !Ref RoleToAssume
   LambdaRoleEnableGuardDuty:
     Type: AWS::IAM::Role
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Description: "Service-Role for Lambda-Enable-GuardDuty to have the required access to execute successfully"
       AssumeRolePolicyDocument:
@@ -72,7 +79,7 @@ Resources:
               - "sts:AssumeRole"
       Path: "/"
       ManagedPolicyArns:
-        - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
       Policies:
       - PolicyName: "Enable-GuardDuty"
         PolicyDocument:
@@ -81,7 +88,7 @@ Resources:
           - Effect: "Allow"
             Action:
               - "sts:AssumeRole"
-            Resource: !Sub "arn:aws:iam::*:role/${RoleToAssume}"
+            Resource: !Sub "arn:${AWS::Partition}:iam::*:role/${RoleToAssume}"
             Condition:
               StringEquals:
                 "aws:PrincipalOrgId": !Ref OrganizationId
@@ -137,8 +144,8 @@ Resources:
               - "organizations:DescribeOrganizationalUnit"
               - "organizations:RegisterDelegatedAdministrator"
             Resource:
-              - !Sub "arn:aws:organizations::${AWS::AccountId}:account/${OrganizationId}/*"
-              - !Sub "arn:aws:organizations::${AWS::AccountId}:account/${OrganizationId}/ou-*"
+              - !Sub "arn:${AWS::Partition}:organizations::${AWS::AccountId}:account/${OrganizationId}/*"
+              - !Sub "arn:${AWS::Partition}:organizations::${AWS::AccountId}:account/${OrganizationId}/ou-*"
           - Effect: "Allow"
             Action:
               - "cloudformation:ListStackInstances"

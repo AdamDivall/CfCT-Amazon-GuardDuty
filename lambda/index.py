@@ -1,213 +1,178 @@
 import boto3
 import json
+import logging
 import os
+from typing import Any
+
 import cfnresponse
 from botocore.exceptions import ClientError
 
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
 # Lambda Environment Variables
-guardduty_master_account_id=os.environ['GUARDDUTY_MASTER_ACCOUNT_ID']
-log_archive_account_id=os.environ['LOG_ARCHIVE_ACCOUNT_ID']
-role_to_assume=os.environ['ROLE_TO_ASSUME']
+guardduty_master_account_id: str = os.environ['GUARDDUTY_MASTER_ACCOUNT_ID']
+log_archive_account_id: str = os.environ['LOG_ARCHIVE_ACCOUNT_ID']
+role_to_assume: str = os.environ['ROLE_TO_ASSUME']
 
-def lambda_handler(event, context):
 
-    # Get a list of all Available Regions supported by Amazon GuardDuty
-    guardduty_regions=boto3.Session().get_available_regions('guardduty')
+def get_partition() -> str:
+    """Resolve the current AWS partition dynamically from STS caller identity."""
+    sts_client = boto3.client('sts')
+    return sts_client.get_caller_identity()['Arn'].split(':')[1]
 
-    # Get a list of all Regions that are governed by AWS Control Tower
-    control_tower_regions=get_control_tower_regions()
 
-    # Generate a STS Session with the AWS Account that will be used for the GuardDuty Master Account
-    guardduty_master_account_session=assume_role(guardduty_master_account_id, role_to_assume)
+def _enable_guardduty_workflow(
+    guardduty_master_account_session: boto3.Session,
+    guardduty_regions: list[str],
+    control_tower_regions: list[str],
+    accounts: list[dict[str, Any]],
+) -> None:
+    """Shared enablement workflow used by both CloudFormation and EventBridge paths."""
+    publishing_destination = create_s3_destination(guardduty_master_account_session)
 
-    # Get a list of all 'ACTIVE' AWS Account within the AWS Organization
-    accounts=get_all_accounts()
+    for region in control_tower_regions:
+        if region in guardduty_regions:
+            skipregion = enable_guardduty_master(region)
+            if skipregion:
+                continue
+            enable_guardduty_member(
+                guardduty_master_account_session, region, publishing_destination, accounts
+            )
+
+
+def lambda_handler(event: dict[str, Any], context: Any) -> None:
+    """Main Lambda entry point for CloudFormation Custom Resource and EventBridge invocations."""
+    guardduty_regions = boto3.Session().get_available_regions('guardduty')
+    control_tower_regions = get_control_tower_regions()
+    guardduty_master_account_session = assume_role(guardduty_master_account_id, role_to_assume)
+    accounts = get_all_accounts()
 
     if 'RequestType' in event:
-
-        # AWS CloudFormation Create/Update Stack.
-        if (event['RequestType'] == 'Create' or event['RequestType'] == 'Update'):
+        if event['RequestType'] in ('Create', 'Update'):
             try:
-
-                # Create KMS Key with an appropriate Key Policy and Key Rotation Enabled. Create an S3 Bucket that then has Encryption Enabled by Default using the KMS Key and apply a Bucket Policy that enforces GuardDuty to ensure any objects are encryped when written to the bucket.
-                publishing_destination=create_s3_destination(guardduty_master_account_session)
-
-                # Loop through all AWS Control Tower Governed Regions
-                skipregion=False
-                for region in control_tower_regions:
-                    if region in guardduty_regions:
-
-                        # Configure Amazon GuardDuty in the Control Tower Management Account and Delegate Admin to an AWS Account as defined in the Lambda Environment Variables.
-                        skipregion=enable_guardduty_master(region)
-                        if skipregion:
-                            continue
-                        else:
-
-                            # Configure Amazon GuardDuty with a Publishing Destination for GuardDuty Findings in the GuardDuty Admin Account that leverages the Amazon S3 Bucket that has been created in "create_s3_destination". Then loop through all 'ACTIVE' AWS Account in the AWS Organization and add them as a GuardDuty Member (and therefore behind the scenes creating a Detector).  Finally update the Organization Configuration and all GuardDuty Members so that S3 Protection is enabled.
-                            enable_guardduty_member(guardduty_master_account_session, region, publishing_destination, accounts)
+                _enable_guardduty_workflow(
+                    guardduty_master_account_session, guardduty_regions,
+                    control_tower_regions, accounts,
+                )
             except ClientError as e:
-                print(e.response['Error']['Message'])
+                logger.exception("Failed during GuardDuty enablement")
                 cfnresponse.send(event, context, cfnresponse.FAILED, e.response)
+                return
 
-        # AWS CloudFormation Delete Stack.
-        elif (event['RequestType'] == 'Delete'):
+        elif event['RequestType'] == 'Delete':
             try:
-
-                # Loop through all AWS Control Tower Governed Regions
                 for region in control_tower_regions:
                     if region in guardduty_regions:
-
-                        # Disable Amazon GuardDuty in all 'ACTIVE' AWS Accounts in the AWS Organization (and therefore behind the scenes deleting a Detector).
                         disable_guardduty_member(guardduty_master_account_session, region, accounts)
-
-                # Disable the Delegated Admin for Amazon GuardDuty.
                 disable_guardduty_master()
-
             except ClientError as e:
-                print(e.response['Error']['Message'])
+                logger.exception("Failed during GuardDuty disablement")
                 cfnresponse.send(event, context, cfnresponse.FAILED, e.response)
+                return
 
         cfnresponse.send(event, context, cfnresponse.SUCCESS, {})
 
     else:
-        print("Invoked by Amazon EventBridge Rule")
-        # Create KMS Key with an appropriate Key Policy and Key Rotation Enabled. Create an S3 Bucket that then has Encryption Enabled by Default using the KMS Key and apply a Bucket Policy that enforces GuardDuty to ensure any objects are encryped when written to the bucket.
-        publishing_destination=create_s3_destination(guardduty_master_account_session)
-
-        # Loop through all AWS Control Tower Governed Regions
-        skipregion=False
-        for region in control_tower_regions:
-            if region in guardduty_regions:
-
-                # Configure Amazon GuardDuty in the Control Tower Management Account and Delegate Admin to an AWS Account as defined in the Lambda Environment Variables.
-                skipregion=enable_guardduty_master(region)
-                if skipregion:
-                    continue
-                else:
-
-                    # Configure Amazon GuardDuty with a Publishing Destination for GuardDuty Findings in the GuardDuty Admin Account that leverages the Amazon S3 Bucket that has been created in "create_s3_destination". Then loop through all 'ACTIVE' AWS Account in the AWS Organization and add them as a GuardDuty Member (and therefore behind the scenes creating a Detector).  Finally update the Organization Configuration and all GuardDuty Members so that S3 Protection is enabled.
-                    enable_guardduty_member(guardduty_master_account_session, region, publishing_destination, accounts)
-
-def get_control_tower_regions():
-    """
-    Description:
-        Finds the AWS Control Tower governed regions by Identifying the AWS Regions used within the AWS CloudFormation StackSets deployed by AWS Control Tower.
-    Returns:
-        List of AWS Control Tower governed regions.
-    """
-
-    cloudformation_client=boto3.client('cloudformation')
-    control_tower_regions=set()
-    try:
-        stack_instances=cloudformation_client.list_stack_instances(
-            StackSetName="AWSControlTowerBP-BASELINE-CLOUDWATCH"
+        logger.info("Invoked by Amazon EventBridge Rule")
+        _enable_guardduty_workflow(
+            guardduty_master_account_session, guardduty_regions,
+            control_tower_regions, accounts,
         )
-        for stack in stack_instances['Summaries']:
-            control_tower_regions.add(stack['Region'])
-    except Exception as e:
-        print(f"Control Tower StackSet not found in this region")
+
+
+def get_control_tower_regions() -> list[str]:
+    """
+    Finds the AWS Control Tower governed regions by identifying the AWS Regions
+    used within the AWS CloudFormation StackSets deployed by AWS Control Tower.
+    Paginates through all stack instances to handle large deployments.
+    """
+    cloudformation_client = boto3.client('cloudformation')
+    control_tower_regions: set[str] = set()
+    try:
+        paginator = cloudformation_client.get_paginator('list_stack_instances')
+        for page in paginator.paginate(StackSetName="AWSControlTowerBP-BASELINE-CLOUDWATCH"):
+            for stack in page['Summaries']:
+                control_tower_regions.add(stack['Region'])
+    except ClientError as e:
+        logger.warning("Control Tower StackSet not found: %s", e)
         control_tower_regions = {'us-east-1', 'eu-west-2'}
-    print(f"Control Tower Regions: {list(control_tower_regions)}")
+    logger.info("Control Tower Regions: %s", list(control_tower_regions))
     return list(control_tower_regions)
 
-def assume_role(aws_account_id, role_to_assume):
-    """
-    Description:
-        Assumes the provided role in the specified AWS Account and returns a GuardDuty Client.
-    Parameters:
-        "aws_account_id" = AWS Account Number.
-        "role_to_assume" = Role to assume in target account.
-    Returns:
-        GuardDuty Client in the specified AWS Account and AWS Region.
-    """
 
-    # Beginning the AssumeRole process for the Account.
-    sts_client=boto3.client('sts')
-    response=sts_client.assume_role(
-        RoleArn=f'arn:aws:iam::{aws_account_id}:role/{role_to_assume}',
+def assume_role(aws_account_id: str, role_to_assume: str) -> boto3.Session:
+    """
+    Assumes the provided role in the specified AWS Account and returns a boto3 Session.
+    Uses dynamic partition resolution for multi-partition support.
+    """
+    partition = get_partition()
+    sts_client = boto3.client('sts')
+    response = sts_client.assume_role(
+        RoleArn=f'arn:{partition}:iam::{aws_account_id}:role/{role_to_assume}',
         RoleSessionName='EnableGuardDuty'
     )
-    # Storing STS Credentials.
-    sts_session=boto3.Session(
+    sts_session = boto3.Session(
         aws_access_key_id=response['Credentials']['AccessKeyId'],
         aws_secret_access_key=response['Credentials']['SecretAccessKey'],
         aws_session_token=response['Credentials']['SessionToken']
     )
-    print(f"Assumed session for Account ID: {aws_account_id}.")
+    logger.info("Assumed session for Account ID: %s", aws_account_id)
     return sts_session
 
-def get_all_accounts():
-    """
-    Description:
-        Get all Accounts within the AWS Organization.
-    Returns:
-        A list of all AWS Accounts in the AWS Organization that have a Status of 'ACTIVE'.
-    """
 
-    org_client=boto3.client('organizations')
-    all_accounts=[]
-    active_accounts=[]
-    token_tracker={}
-    while True:
-        member_accounts=org_client.list_accounts(
-            **token_tracker
-        )
-        all_accounts.extend(member_accounts['Accounts'])
-        if 'NextToken' in member_accounts:
-            token_tracker['NextToken'] = member_accounts['NextToken']
-        else:
-            break
-    for account in all_accounts:
-        if account['Status'] == 'ACTIVE':
-            active_accounts.append(account)
+def get_all_accounts() -> list[dict[str, Any]]:
+    """
+    Get all Accounts within the AWS Organization that have a Status of 'ACTIVE'.
+    Uses paginator for reliable iteration.
+    """
+    org_client = boto3.client('organizations')
+    active_accounts: list[dict[str, Any]] = []
+    paginator = org_client.get_paginator('list_accounts')
+    for page in paginator.paginate():
+        for account in page['Accounts']:
+            if account['Status'] == 'ACTIVE':
+                active_accounts.append(account)
     return active_accounts
 
-def create_s3_destination(sts_session):
-    """
-    Description:
-        Create the S3 Bucket to be used for the Amazon GuardDuty Publishing Destination in the Control Tower Log Archive Account for the purpose of centralized logging. Amazon GuardDuty findings are encrypted using the AWS KMS Key in the GuardDuty Master Account.  Typically Best Practise would be to use the Control Tower Audit Account.
-    Parameters:
-        "sts_session" = AWS STS session of the GuardDuty Master Account.
-    Returns:
-        Properties for the Amazon GuardDuty Publishing Destination.
-    """
 
-    log_archive_account_session=assume_role(log_archive_account_id, role_to_assume)
-    sts_client=log_archive_account_session.client('sts')
-    s3_client=log_archive_account_session.client('s3')
-    region_session=boto3.session.Session()
-    aws_account_id=sts_client.get_caller_identity()
-    bucket_region=region_session.region_name
-    bucket_name=f"guardduty-{aws_account_id['Account']}-{bucket_region}"
-    access_logging_bucket_name=f"aws-controltower-s3-access-logs-{aws_account_id['Account']}-{bucket_region}"
-    allowed_regions=['af-south-1','ap-east-1','ap-northeast-1','ap-northeast-2','ap-northeast-3','ap-south-1','ap-southeast-1','ap-southeast-2','ca-central-1','cn-north-1','cn-northwest-1','eu-central-1','eu-north-1','eu-south-1','eu-west-1','eu-west-2','eu-west-3','me-south-1','sa-east-1','us-east-2','us-gov-east-1','us-gov-west-1','us-west-1','us-west-2']
-    kms_key_arn=""
+def create_s3_destination(sts_session: boto3.Session) -> dict[str, str]:
+    """
+    Create the S3 Bucket for the Amazon GuardDuty Publishing Destination in the
+    Control Tower Log Archive Account. Configures KMS encryption, bucket policy
+    with confused deputy protections, versioning, and access logging.
+    """
+    partition = get_partition()
+    log_archive_account_session = assume_role(log_archive_account_id, role_to_assume)
+    sts_client = log_archive_account_session.client('sts')
+    s3_client = log_archive_account_session.client('s3')
+    region_session = boto3.session.Session()
+    aws_account_id = sts_client.get_caller_identity()
+    bucket_region = region_session.region_name
+    bucket_name = f"guardduty-{aws_account_id['Account']}-{bucket_region}"
+    access_logging_bucket_name = f"aws-controltower-s3-access-logs-{aws_account_id['Account']}-{bucket_region}"
+    kms_key_arn = ""
+
     try:
-        if bucket_region in allowed_regions:
-            kms_key_arn=create_kms_key(sts_session, bucket_region)
-            print("Creating Amazon S3 Bucket to be used as the Amazon GuardDuty Publishing Destination.")
+        kms_key_arn = create_kms_key(sts_session, bucket_region)
+        logger.info("Creating Amazon S3 Bucket to be used as the Amazon GuardDuty Publishing Destination.")
+        if bucket_region == 'us-east-1':
+            s3_client.create_bucket(Bucket=bucket_name)
+        else:
             s3_client.create_bucket(
                 Bucket=bucket_name,
                 CreateBucketConfiguration={
                     'LocationConstraint': bucket_region
                 }
             )
-        elif bucket_region.startswith('eu'):
-            kms_key_arn=create_kms_key(sts_session, bucket_region)
-            print("Creating Amazon S3 Bucket to be used as the Amazon GuardDuty Publishing Destination.")
-            s3_client.create_bucket(
-                Bucket=bucket_name,
-                CreateBucketConfiguration={
-                    'LocationConstraint': 'EU'
-                }
-            )
+    except ClientError as e:
+        if e.response['Error']['Code'] == 'BucketAlreadyOwnedByYou':
+            logger.info("Amazon S3 Bucket %s already exists.", bucket_name)
+            if not kms_key_arn:
+                kms_key_arn = create_kms_key(sts_session, bucket_region)
         else:
-            # Bucket will be created in us-east-1
-            kms_key_arn=create_kms_key(sts_session, 'us-east-1')
-            print("Creating Amazon S3 Bucket to be used as the Amazon GuardDuty Publishing Destination.")
-            s3_client.create_bucket(Bucket=bucket_name)
-    except Exception as e:
-        print(f"Amazon S3 Bucket {bucket_name} already exists.")
+            raise
+
     bucket_policy = {
         'Version': '2012-10-17',
         'Statement': [
@@ -222,7 +187,12 @@ def create_s3_destination(sts_session):
                     's3:ListBucket',
                     's3:GetBucketLocation'
                 ],
-                'Resource': f'arn:aws:s3:::{bucket_name}'
+                'Resource': f'arn:{partition}:s3:::{bucket_name}',
+                'Condition': {
+                    'StringEquals': {
+                        'aws:SourceAccount': guardduty_master_account_id
+                    }
+                }
             },
             {
                 'Sid': 'AWSBucketDelivery',
@@ -231,16 +201,21 @@ def create_s3_destination(sts_session):
                     'Service': 'guardduty.amazonaws.com'
                 },
                 'Action': 's3:PutObject',
-                'Resource': f'arn:aws:s3:::{bucket_name}/*'
+                'Resource': f'arn:{partition}:s3:::{bucket_name}/*',
+                'Condition': {
+                    'StringEquals': {
+                        'aws:SourceAccount': guardduty_master_account_id
+                    }
+                }
             },
             {
-                'Sid': 'Deny unencrypted object uploads. This is optional',
+                'Sid': 'DenyUnencryptedObjectUploads',
                 'Effect': 'Deny',
                 'Principal': {
                     'Service': 'guardduty.amazonaws.com'
                 },
                 'Action': 's3:PutObject',
-                'Resource': f'arn:aws:s3:::{bucket_name}/*',
+                'Resource': f'arn:{partition}:s3:::{bucket_name}/*',
                 'Condition': {
                     'StringNotEquals': {
                         's3:x-amz-server-side-encryption': 'aws:kms'
@@ -248,13 +223,13 @@ def create_s3_destination(sts_session):
                 }
             },
             {
-                'Sid': 'Deny incorrect encryption header. This is optional',
+                'Sid': 'DenyIncorrectEncryptionHeader',
                 'Effect': 'Deny',
                 'Principal': {
                     'Service': 'guardduty.amazonaws.com'
                 },
                 'Action': 's3:PutObject',
-                'Resource': f'arn:aws:s3:::{bucket_name}/*',
+                'Resource': f'arn:{partition}:s3:::{bucket_name}/*',
                 'Condition': {
                     'StringNotEquals': {
                         's3:x-amz-server-side-encryption-aws-kms-key-id': kms_key_arn
@@ -262,11 +237,11 @@ def create_s3_destination(sts_session):
                 }
             },
             {
-                'Sid': 'Deny non-HTTPS access',
+                'Sid': 'DenyNonHTTPSAccess',
                 'Effect': 'Deny',
                 'Principal': '*',
                 'Action': 's3:*',
-                'Resource': f'arn:aws:s3:::{bucket_name}/*',
+                'Resource': f'arn:{partition}:s3:::{bucket_name}/*',
                 'Condition': {
                     'Bool': {
                         'aws:SecureTransport': 'false'
@@ -275,8 +250,7 @@ def create_s3_destination(sts_session):
             }
         ]
     }
-    bucket_policy = json.dumps(bucket_policy)
-    s3_client.put_bucket_policy(Bucket=bucket_name, Policy=bucket_policy)
+    s3_client.put_bucket_policy(Bucket=bucket_name, Policy=json.dumps(bucket_policy))
     s3_client.put_bucket_encryption(
         Bucket=bucket_name,
         ServerSideEncryptionConfiguration={
@@ -308,33 +282,28 @@ def create_s3_destination(sts_session):
         },
         ExpectedBucketOwner=aws_account_id['Account']
     )
-    destination_properties = {
-            'DestinationArn': f'arn:aws:s3:::{bucket_name}',
-            'KmsKeyArn': kms_key_arn
+    return {
+        'DestinationArn': f'arn:{partition}:s3:::{bucket_name}',
+        'KmsKeyArn': kms_key_arn
     }
-    return destination_properties
 
-def create_kms_key(session, region):
-    """
-    Description:
-        Create the AWS KMS Key required for the GuardDuty Publishing Destination in the specified region.
-    Parameters:
-        "session" = STS Session of the GuardDuty Master Account.
-        "region" = AWS Region where GuardDuty Delegated Admin is to be enabled.
-    Returns:
-        ARN of the KMS Key that is created.
-    """
 
-    kms_client=session.client('kms', region_name=region)
-    key_alias='alias/ControlTowerGuardduty'
+def create_kms_key(session: boto3.Session, region: str) -> str:
+    """
+    Create or retrieve the AWS KMS Key for the GuardDuty Publishing Destination.
+    Uses dynamic partition resolution for multi-partition support.
+    """
+    partition = get_partition()
+    kms_client = session.client('kms', region_name=region)
+    key_alias = 'alias/ControlTowerGuardduty'
 
     try:
-        key_response=kms_client.describe_key(KeyId=key_alias)
-        print(f"Found an existing AWS KMS Key with the Alias: {key_alias}.")
+        key_response = kms_client.describe_key(KeyId=key_alias)
+        logger.info("Found an existing AWS KMS Key with the Alias: %s", key_alias)
         return key_response['KeyMetadata']['Arn']
-    except Exception as e:
-        print(f"Creating a new AWS KMS Key with the Alias {key_alias}.")
-        key_policy={
+    except kms_client.exceptions.NotFoundException:
+        logger.info("Creating a new AWS KMS Key with the Alias %s", key_alias)
+        key_policy = {
             'Version': '2012-10-17',
             'Id': 'auto-controltower-guardduty',
             'Statement': [
@@ -342,7 +311,7 @@ def create_kms_key(session, region):
                     'Sid': 'Enable IAM User Permissions',
                     'Effect': 'Allow',
                     'Principal': {
-                        'AWS': f'arn:aws:iam::{guardduty_master_account_id}:root'
+                        'AWS': f'arn:{partition}:iam::{guardduty_master_account_id}:root'
                     },
                     'Action': 'kms:*',
                     'Resource': '*'
@@ -351,7 +320,7 @@ def create_kms_key(session, region):
                     'Sid': 'Allow access for Key Administrators',
                     'Effect': 'Allow',
                     'Principal': {
-                        'AWS': f'arn:aws:iam::{guardduty_master_account_id}:role/AWSControlTowerExecution'
+                        'AWS': f'arn:{partition}:iam::{guardduty_master_account_id}:role/AWSControlTowerExecution'
                     },
                     'Action': [
                         'kms:Create*',
@@ -406,9 +375,8 @@ def create_kms_key(session, region):
                 }
             ]
         }
-        key_policy=json.dumps(key_policy)
-        key_result=kms_client.create_key(
-            Policy=key_policy,
+        key_result = kms_client.create_key(
+            Policy=json.dumps(key_policy),
             Description='The Encryption Key to Encrypt/Decrypt Amazon GuardDuty findings'
         )
         kms_client.create_alias(
@@ -416,204 +384,222 @@ def create_kms_key(session, region):
             TargetKeyId=key_result['KeyMetadata']['KeyId']
         )
         kms_client.enable_key_rotation(
-           KeyId=key_result['KeyMetadata']['KeyId']
+            KeyId=key_result['KeyMetadata']['KeyId']
         )
         return key_result['KeyMetadata']['Arn']
 
-def enable_guardduty_master(region):
-    """
-    Description:
-        Enable the Amaazon GuardDuty Delegated Admin Account from the AWS Control Tower Management Account.
-    Parameters:
-        "region" = AWS Region where GuardDuty Delegated Admin is to be enabled.
-    """
 
-    guardduty_client=boto3.client('guardduty', region_name=region)
-    skipregion=False
+def enable_guardduty_master(region: str) -> bool:
+    """
+    Enable the Amazon GuardDuty Delegated Admin Account from the
+    AWS Control Tower Management Account.
+    """
+    guardduty_client = boto3.client('guardduty', region_name=region)
+    skipregion = False
     try:
-        detectors=guardduty_client.list_detectors()
-        delegated_admin=guardduty_client.list_organization_admin_accounts()
+        detectors = guardduty_client.list_detectors()
+        delegated_admin = guardduty_client.list_organization_admin_accounts()
         if len(detectors['DetectorIds']) > 0:
-            print(f"Amazon GuardDuty has already been enabled in the AWS Control Tower Management Account in region {region}.")
-        else:
-            guardduty_client.create_detector(
-                Enable=True
+            logger.info(
+                "Amazon GuardDuty already enabled in Management Account in region %s.", region
             )
-            print(f"Created Amazon GuardDuty Detector in the AWS Control Tower Management Account in region {region}.")
-    except Exception as e:
-        skipregion=True
-        print(e)
+        else:
+            guardduty_client.create_detector(Enable=True)
+            logger.info(
+                "Created Amazon GuardDuty Detector in Management Account in region %s.", region
+            )
+    except ClientError as e:
+        skipregion = True
+        logger.exception("Error enabling GuardDuty detector in region %s", region)
     try:
         if skipregion:
             return skipregion
-        elif delegated_admin['AdminAccounts'] and delegated_admin['AdminAccounts'][0]['AdminAccountId'] == guardduty_master_account_id:
-            print(f"Account ID: {guardduty_master_account_id} is the Delegated Admin for Amazon GuardDuty.")
+        elif (
+            delegated_admin['AdminAccounts']
+            and delegated_admin['AdminAccounts'][0]['AdminAccountId'] == guardduty_master_account_id
+        ):
+            logger.info(
+                "Account ID: %s is the Delegated Admin for Amazon GuardDuty.",
+                guardduty_master_account_id,
+            )
         else:
-            print(f"Delegating Admin for Amazon GuardDuty to Account ID: {guardduty_master_account_id}.")
-            new_delegated_admin=guardduty_client.enable_organization_admin_account(
+            logger.info(
+                "Delegating Admin for Amazon GuardDuty to Account ID: %s.",
+                guardduty_master_account_id,
+            )
+            guardduty_client.enable_organization_admin_account(
                 AdminAccountId=guardduty_master_account_id
             )
         return skipregion
-    except Exception as e:
-        print(e)
+    except ClientError as e:
+        logger.exception("Error delegating GuardDuty admin in region %s", region)
+        return True
 
-def enable_guardduty_member(guardduty_master_account_session, region, destination_properties, accounts):
-    """
-    Description:
-        Configure Amazon GuardDuty with a Publishing Destination for GuardDuty Findings. Add all 'ACTIVE' AWS Accounts in the AWS Organization as a GuardDuty Member (and therefore behind the scenes creating a Detector). Finally update the GuardDuty Master Account, the Organization Configuration and all GuardDuty Members so that S3 Protection is enabled.
-    Parameters:
-        "guardduty_master_account_session" = AWS STS sesion of the GuardDuty Master Account
-        "region" = AWS Region where GuardDuty Delegated Admin is to be enabled.
-        "destination_properties" = Properties for the Amazon GuardDuty Publishing Destination.
-        "accounts" = List of all Active AWS Accounts within the AWS Organization.
-    """
 
-    delegated_admin_client=guardduty_master_account_session.client('guardduty', region_name=region)
+def enable_guardduty_member(
+    guardduty_master_account_session: boto3.Session,
+    region: str,
+    destination_properties: dict[str, str],
+    accounts: list[dict[str, Any]],
+) -> None:
+    """
+    Configure Amazon GuardDuty with a Publishing Destination, enroll member accounts,
+    and enable protection features using the modern Features API (replacing deprecated DataSources).
+    """
+    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region)
     try:
-        detector_ids=delegated_admin_client.list_detectors()
-    except Exception as ex:
-        print(f"Unable to list Amazon GuardDuty Detectors in region {region}. Error: {ex}")
+        detector_ids = delegated_admin_client.list_detectors()
+    except ClientError as ex:
+        logger.exception("Unable to list Amazon GuardDuty Detectors in region %s", region)
         return
-    detector_id=detector_ids['DetectorIds'][0]
-    publishing_destinations=delegated_admin_client.list_publishing_destinations(
+    detector_id = detector_ids['DetectorIds'][0]
+
+    # Configure publishing destination
+    publishing_destinations = delegated_admin_client.list_publishing_destinations(
         DetectorId=detector_id
     )
     try:
-      if not publishing_destinations['Destinations']:
-          delegated_admin_client.create_publishing_destination(
-              DetectorId=detector_id,
-              DestinationType='S3',
-              DestinationProperties=destination_properties,
-              ClientToken=detector_id
-          )
-          print(f"Created the Amazon GuardDuty Publishing Destination for region {region}.")
-      else:
-          delegated_admin_client.update_publishing_destination(
-              DetectorId=detector_id,
-              DestinationId=publishing_destinations['Destinations'][0]['DestinationId'],
-              DestinationProperties=destination_properties
-          )
-          print(f"Updated the Amazon GuardDuty Publishing Destination for region {region}.")
-    except Exception as e:
-        print(f"Error Creating or Updating the Amazon GuardDuty Publishing Destination: {e}")
+        if not publishing_destinations['Destinations']:
+            delegated_admin_client.create_publishing_destination(
+                DetectorId=detector_id,
+                DestinationType='S3',
+                DestinationProperties=destination_properties,
+                ClientToken=detector_id
+            )
+            logger.info("Created the Amazon GuardDuty Publishing Destination for region %s.", region)
+        else:
+            delegated_admin_client.update_publishing_destination(
+                DetectorId=detector_id,
+                DestinationId=publishing_destinations['Destinations'][0]['DestinationId'],
+                DestinationProperties=destination_properties
+            )
+            logger.info("Updated the Amazon GuardDuty Publishing Destination for region %s.", region)
+    except ClientError as e:
+        logger.exception("Error configuring GuardDuty Publishing Destination in region %s", region)
+
+    # Update detector with modern Features API (replaces deprecated DataSources)
+    guardduty_features = [
+        {'Name': 'S3_DATA_EVENTS', 'Status': 'ENABLED'},
+        {'Name': 'EKS_AUDIT_LOGS', 'Status': 'ENABLED'},
+        {'Name': 'EBS_MALWARE_PROTECTION', 'Status': 'ENABLED'},
+        {'Name': 'RDS_LOGIN_EVENTS', 'Status': 'ENABLED'},
+        {'Name': 'LAMBDA_NETWORK_LOGS', 'Status': 'ENABLED'},
+        {'Name': 'RUNTIME_MONITORING', 'Status': 'ENABLED'},
+    ]
     delegated_admin_client.update_detector(
         DetectorId=detector_id,
-        DataSources={
-            'S3Logs': {
-                'Enable': True
-            },
-            'Kubernetes': {
-                'AuditLogs': {
-                    'Enable': True
-                }
-            }
-        }
+        Features=guardduty_features
     )
+
+    # Update organization configuration with modern Features API
+    org_features = [
+        {'Name': 'S3_DATA_EVENTS', 'AutoEnable': 'NEW'},
+        {'Name': 'EKS_AUDIT_LOGS', 'AutoEnable': 'NEW'},
+        {'Name': 'EBS_MALWARE_PROTECTION', 'AutoEnable': 'NEW'},
+        {'Name': 'RDS_LOGIN_EVENTS', 'AutoEnable': 'NEW'},
+        {'Name': 'LAMBDA_NETWORK_LOGS', 'AutoEnable': 'NEW'},
+        {'Name': 'RUNTIME_MONITORING', 'AutoEnable': 'NEW'},
+    ]
     delegated_admin_client.update_organization_configuration(
         DetectorId=detector_id,
-        AutoEnable=True,
-        DataSources={
-            'S3Logs': {
-                'AutoEnable': True
-            },
-            'Kubernetes': {
-                'AuditLogs': {
-                    'AutoEnable': True
-                }
-            }
-        }
+        AutoEnableOrganizationMembers='NEW',
+        Features=org_features
     )
-    print(f"Updated the Organization Configuration to AutoEnable Amazon S3 Protection & AWS EKS Audit Log Protection for Amazon GuardDuty in region {region}.")
-    details=[]
-    failed_accounts=[]
-    s3_failed_accounts=[]
-    all_account_ids=[]
+    logger.info(
+        "Updated Organization Configuration to AutoEnable all GuardDuty protection features in region %s.",
+        region,
+    )
+
+    # Enroll member accounts
+    details: list[dict[str, str]] = []
+    all_account_ids: list[str] = []
     for account in accounts:
-        if (account['Id'] != guardduty_master_account_id):
-            details.append(
-                {
+        if account['Id'] != guardduty_master_account_id:
+            details.append({
                 'AccountId': account['Id'],
                 'Email': account['Email']
-                }
-            )
+            })
             all_account_ids.append(account['Id'])
-    details_batch=chunks(details, 50)
-    ids_batch=chunks(all_account_ids, 50)
+
     try:
-        for b in details_batch:
-            unprocessed_accounts=delegated_admin_client.create_members(
+        for batch in chunks(details, 50):
+            unprocessed_accounts = delegated_admin_client.create_members(
                 DetectorId=detector_id,
-                AccountDetails=details
+                AccountDetails=batch  # Fixed: was passing full list instead of batch
             )['UnprocessedAccounts']
-            if (len(unprocessed_accounts) > 0):
-                failed_accounts.append(unprocessed_accounts)
-        try:
-            for i in ids_batch:
-                s3_unprocessed_accounts=delegated_admin_client.update_member_detectors(
+            if len(unprocessed_accounts) > 0:
+                logger.warning("Unprocessed accounts during member creation: %s", unprocessed_accounts)
+
+        for id_batch in chunks(all_account_ids, 50):
+            try:
+                s3_unprocessed = delegated_admin_client.update_member_detectors(
                     DetectorId=detector_id,
-                    AccountIds=i,
-                    DataSources={
-                        'S3Logs': {
-                            'Enable': True
-                        }
-                    }
+                    AccountIds=id_batch,
+                    Features=guardduty_features
                 )['UnprocessedAccounts']
-                print(f"Enabled Amazon S3 Protection in Amazon GuardDuty for Account ID(s): {i} in {region}.")
-                if (len(s3_unprocessed_accounts) >0 ):
-                    s3_failed_accounts.extend(s3_unprocessed_accounts)
-        except ClientError as s3_exception:
-            print(f"Error configuring Amazon S3 Protection in Amazon GuardDuty for Account ID: {account}, Region: {region}. Error: {s3_exception}")
+                logger.info(
+                    "Enabled GuardDuty protection features for Account ID(s): %s in %s.",
+                    id_batch, region,
+                )
+                if len(s3_unprocessed) > 0:
+                    logger.warning("Unprocessed accounts during feature update: %s", s3_unprocessed)
+            except ClientError as e:
+                logger.exception(
+                    "Error configuring GuardDuty features for accounts in region %s", region
+                )
     except ClientError as e:
-        print(f"Error Processing Account ID {account}. Error: {e}")
+        logger.exception("Error processing member accounts in region %s", region)
 
-def chunks(l, n):
-    for i in range(0, len(l), n):
-        yield l[i:i+n]
 
-def disable_guardduty_master():
-    """
-    Description:
-        Disable the Amazon GuardDuty Delegated Admin Account from the Control Tower Management Account.
-    Parameters:
-        "region" = AWS Region where the Delegated Admin for Amazon GuardDuty is to be disabled.
-    """
+def chunks(lst: list, n: int):
+    """Yield successive n-sized chunks from lst."""
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
 
-    guardduty_client=boto3.client('guardduty')
+
+def disable_guardduty_master() -> None:
+    """Disable the Amazon GuardDuty Delegated Admin from the Control Tower Management Account."""
+    guardduty_client = boto3.client('guardduty')
     try:
         guardduty_client.disable_organization_admin_account(
             AdminAccountId=guardduty_master_account_id
         )
-        print(f"Disabled Delegated Admin for Amazon GuardDuty in Account ID: {guardduty_master_account_id}.")
-    except Exception as e:
-        print(e)
-
-def disable_guardduty_member(guardduty_master_account_session, region, accounts):
-    """
-    Description:
-        Disable Amazon GuardDuty in all 'ACTIVE' AWS Accounts in the AWS Organization (and therefore behind the scenes deleting a Detector).
-    Parameters:
-        "region" = AWS Region where Amazon GuardDuty is to be disabled.
-        "accounts" = List of all Active AWS Accounts within the AWS Organization.
-    """
-    delegated_admin_client=guardduty_master_account_session.client('guardduty', region_name=region)
-    try:
-        detector_ids=delegated_admin_client.list_detectors()
-    except Exception as ex:
-        print(f"Unable to list Amazon GuardDuty Detectors in region {region}. Error: {ex}")
-        return
-    detector_id=detector_ids['DetectorIds'][0]
-    all_account_ids=[]
-    for account in accounts:
-        member_account_session=assume_role(account['Id'], role_to_assume)
-        member_client=member_account_session.client('guardduty', region_name=region)
-        try:
-            detector_ids=member_client.list_detectors()
-        except Exception as ex:
-            print(f"Unable to list Amazon GuardDuty Detectors in region {region}.")
-            return
-        detector_id=detector_ids['DetectorIds'][0]
-        member_client.delete_detector(
-            DetectorId=detector_id
+        logger.info(
+            "Disabled Delegated Admin for Amazon GuardDuty in Account ID: %s.",
+            guardduty_master_account_id,
         )
-        print(f"Disabled Amazon GuardDuty in Account ID: {account['Id']} in region {region}.")
-        all_account_ids.append(account['Id'])
+    except ClientError as e:
+        logger.exception("Error disabling GuardDuty delegated admin")
+
+
+def disable_guardduty_member(
+    guardduty_master_account_session: boto3.Session,
+    region: str,
+    accounts: list[dict[str, Any]],
+) -> None:
+    """Disable Amazon GuardDuty in all ACTIVE AWS Accounts by deleting their detectors."""
+    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region)
+    try:
+        detector_ids = delegated_admin_client.list_detectors()
+    except ClientError as ex:
+        logger.exception("Unable to list Amazon GuardDuty Detectors in region %s", region)
+        return
+
+    for account in accounts:
+        try:
+            member_account_session = assume_role(account['Id'], role_to_assume)
+            member_client = member_account_session.client('guardduty', region_name=region)
+            member_detector_ids = member_client.list_detectors()
+            if member_detector_ids['DetectorIds']:
+                member_client.delete_detector(
+                    DetectorId=member_detector_ids['DetectorIds'][0]
+                )
+                logger.info(
+                    "Disabled Amazon GuardDuty in Account ID: %s in region %s.",
+                    account['Id'], region,
+                )
+        except ClientError as ex:
+            logger.exception(
+                "Error disabling GuardDuty in Account ID: %s, region %s",
+                account['Id'], region,
+            )
