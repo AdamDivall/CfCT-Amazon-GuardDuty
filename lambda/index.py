@@ -5,20 +5,34 @@ import os
 from typing import Any
 
 import cfnresponse
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+# Retry configuration for AWS API calls — adaptive mode handles throttling
+# with exponential backoff automatically
+BOTO_CONFIG = Config(
+    retries={
+        'max_attempts': 5,
+        'mode': 'adaptive'
+    }
+)
+
 # Lambda Environment Variables
 guardduty_master_account_id: str = os.environ['GUARDDUTY_MASTER_ACCOUNT_ID']
 log_archive_account_id: str = os.environ['LOG_ARCHIVE_ACCOUNT_ID']
 role_to_assume: str = os.environ['ROLE_TO_ASSUME']
+fallback_regions: list[str] = [
+    r.strip() for r in os.environ.get('FALLBACK_REGIONS', 'us-east-1,eu-west-2').split(',')
+    if r.strip()
+]
 
 
 def get_partition() -> str:
     """Resolve the current AWS partition dynamically from STS caller identity."""
-    sts_client = boto3.client('sts')
+    sts_client = boto3.client('sts', config=BOTO_CONFIG)
     return sts_client.get_caller_identity()['Arn'].split(':')[1]
 
 
@@ -87,7 +101,7 @@ def get_control_tower_regions() -> list[str]:
     used within the AWS CloudFormation StackSets deployed by AWS Control Tower.
     Paginates through all stack instances to handle large deployments.
     """
-    cloudformation_client = boto3.client('cloudformation')
+    cloudformation_client = boto3.client('cloudformation', config=BOTO_CONFIG)
     control_tower_regions: set[str] = set()
     try:
         paginator = cloudformation_client.get_paginator('list_stack_instances')
@@ -96,7 +110,7 @@ def get_control_tower_regions() -> list[str]:
                 control_tower_regions.add(stack['Region'])
     except ClientError as e:
         logger.warning("Control Tower StackSet not found: %s", e)
-        control_tower_regions = {'us-east-1', 'eu-west-2'}
+        control_tower_regions = set(fallback_regions)
     logger.info("Control Tower Regions: %s", list(control_tower_regions))
     return list(control_tower_regions)
 
@@ -107,7 +121,7 @@ def assume_role(aws_account_id: str, role_to_assume: str) -> boto3.Session:
     Uses dynamic partition resolution for multi-partition support.
     """
     partition = get_partition()
-    sts_client = boto3.client('sts')
+    sts_client = boto3.client('sts', config=BOTO_CONFIG)
     response = sts_client.assume_role(
         RoleArn=f'arn:{partition}:iam::{aws_account_id}:role/{role_to_assume}',
         RoleSessionName='EnableGuardDuty'
@@ -126,7 +140,7 @@ def get_all_accounts() -> list[dict[str, Any]]:
     Get all Accounts within the AWS Organization that have a Status of 'ACTIVE'.
     Uses paginator for reliable iteration.
     """
-    org_client = boto3.client('organizations')
+    org_client = boto3.client('organizations', config=BOTO_CONFIG)
     active_accounts: list[dict[str, Any]] = []
     paginator = org_client.get_paginator('list_accounts')
     for page in paginator.paginate():
@@ -144,8 +158,8 @@ def create_s3_destination(sts_session: boto3.Session) -> dict[str, str]:
     """
     partition = get_partition()
     log_archive_account_session = assume_role(log_archive_account_id, role_to_assume)
-    sts_client = log_archive_account_session.client('sts')
-    s3_client = log_archive_account_session.client('s3')
+    sts_client = log_archive_account_session.client('sts', config=BOTO_CONFIG)
+    s3_client = log_archive_account_session.client('s3', config=BOTO_CONFIG)
     region_session = boto3.session.Session()
     aws_account_id = sts_client.get_caller_identity()
     bucket_region = region_session.region_name
@@ -172,6 +186,17 @@ def create_s3_destination(sts_session: boto3.Session) -> dict[str, str]:
                 kms_key_arn = create_kms_key(sts_session, bucket_region)
         else:
             raise
+
+    # Block all public access to the bucket
+    s3_client.put_public_access_block(
+        Bucket=bucket_name,
+        PublicAccessBlockConfiguration={
+            'BlockPublicAcls': True,
+            'IgnorePublicAcls': True,
+            'BlockPublicPolicy': True,
+            'RestrictPublicBuckets': True
+        }
+    )
 
     bucket_policy = {
         'Version': '2012-10-17',
@@ -267,7 +292,6 @@ def create_s3_destination(sts_session: boto3.Session) -> dict[str, str]:
     s3_client.put_bucket_versioning(
         Bucket=bucket_name,
         VersioningConfiguration={
-            'MFADelete': 'Disabled',
             'Status': 'Enabled'
         },
         ExpectedBucketOwner=aws_account_id['Account']
@@ -294,7 +318,7 @@ def create_kms_key(session: boto3.Session, region: str) -> str:
     Uses dynamic partition resolution for multi-partition support.
     """
     partition = get_partition()
-    kms_client = session.client('kms', region_name=region)
+    kms_client = session.client('kms', region_name=region, config=BOTO_CONFIG)
     key_alias = 'alias/ControlTowerGuardduty'
 
     try:
@@ -394,7 +418,7 @@ def enable_guardduty_master(region: str) -> bool:
     Enable the Amazon GuardDuty Delegated Admin Account from the
     AWS Control Tower Management Account.
     """
-    guardduty_client = boto3.client('guardduty', region_name=region)
+    guardduty_client = boto3.client('guardduty', region_name=region, config=BOTO_CONFIG)
     skipregion = False
     try:
         detectors = guardduty_client.list_detectors()
@@ -446,7 +470,7 @@ def enable_guardduty_member(
     Configure Amazon GuardDuty with a Publishing Destination, enroll member accounts,
     and enable protection features using the modern Features API (replacing deprecated DataSources).
     """
-    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region)
+    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region, config=BOTO_CONFIG)
     try:
         detector_ids = delegated_admin_client.list_detectors()
     except ClientError as ex:
@@ -558,18 +582,18 @@ def chunks(lst: list, n: int):
 
 
 def disable_guardduty_master() -> None:
-    """Disable the Amazon GuardDuty Delegated Admin from the Control Tower Management Account."""
-    guardduty_client = boto3.client('guardduty')
-    try:
-        guardduty_client.disable_organization_admin_account(
-            AdminAccountId=guardduty_master_account_id
-        )
-        logger.info(
-            "Disabled Delegated Admin for Amazon GuardDuty in Account ID: %s.",
-            guardduty_master_account_id,
-        )
-    except ClientError as e:
-        logger.exception("Error disabling GuardDuty delegated admin")
+    """
+    Disable the Amazon GuardDuty Delegated Admin from the Control Tower Management Account.
+    Raises ClientError on failure so the caller can report FAILED to CloudFormation.
+    """
+    guardduty_client = boto3.client('guardduty', config=BOTO_CONFIG)
+    guardduty_client.disable_organization_admin_account(
+        AdminAccountId=guardduty_master_account_id
+    )
+    logger.info(
+        "Disabled Delegated Admin for Amazon GuardDuty in Account ID: %s.",
+        guardduty_master_account_id,
+    )
 
 
 def disable_guardduty_member(
@@ -578,7 +602,7 @@ def disable_guardduty_member(
     accounts: list[dict[str, Any]],
 ) -> None:
     """Disable Amazon GuardDuty in all ACTIVE AWS Accounts by deleting their detectors."""
-    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region)
+    delegated_admin_client = guardduty_master_account_session.client('guardduty', region_name=region, config=BOTO_CONFIG)
     try:
         detector_ids = delegated_admin_client.list_detectors()
     except ClientError as ex:
@@ -588,7 +612,7 @@ def disable_guardduty_member(
     for account in accounts:
         try:
             member_account_session = assume_role(account['Id'], role_to_assume)
-            member_client = member_account_session.client('guardduty', region_name=region)
+            member_client = member_account_session.client('guardduty', region_name=region, config=BOTO_CONFIG)
             member_detector_ids = member_client.list_detectors()
             if member_detector_ids['DetectorIds']:
                 member_client.delete_detector(

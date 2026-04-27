@@ -22,5 +22,9 @@
   {
     "ParameterKey": "RoleToAssume",
     "ParameterValue": "AWSControlTowerExecution"
+  },
+  {
+    "ParameterKey": "FallbackRegions",
+    "ParameterValue": "us-east-1,eu-west-2"
   }
 ]
