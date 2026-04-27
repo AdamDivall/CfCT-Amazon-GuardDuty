@@ -1,0 +1,4 @@
+templates:
+  - enable-guardduty.yaml
+ignore_checks:
+  - W3002  # S3 bucket reference may not exist

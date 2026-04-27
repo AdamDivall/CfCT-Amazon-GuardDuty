@@ -28,6 +28,10 @@ Parameters:
   S3Key:
     Type: String
     Description: "The S3 Path to the Lambda Zip File"
+  FallbackRegions:
+    Type: String
+    Default: 'us-east-1,eu-west-2'
+    Description: "Comma-separated list of fallback AWS regions to use if Control Tower StackSet lookup fails."
   RoleToAssume:
     Type: String
     Default: 'AWSControlTowerExecution'
@@ -62,6 +66,9 @@ Resources:
             GUARDDUTY_MASTER_ACCOUNT_ID: !Ref GuardDutyMasterAccountId
             LOG_ARCHIVE_ACCOUNT_ID: !Ref LogArchiveAccountId
             ROLE_TO_ASSUME: !Ref RoleToAssume
+            FALLBACK_REGIONS: !Ref FallbackRegions
+      DeadLetterConfig:
+        TargetArn: !GetAtt GuardDutyDLQ.Arn
   LambdaRoleEnableGuardDuty:
     Type: AWS::IAM::Role
     DeletionPolicy: Retain
@@ -80,6 +87,7 @@ Resources:
       Path: "/"
       ManagedPolicyArns:
         - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaDLQExecutionRole"
       Policies:
       - PolicyName: "Enable-GuardDuty"
         PolicyDocument:
@@ -113,6 +121,7 @@ Resources:
               - "s3:CreateBucket"
               - "s3:ListBucket"
               - "s3:PutBucketPolicy"
+              - "s3:PutBucketPublicAccessBlock"
               - "s3:PutEncryptionConfiguration"
               - "s3:PutBucketLogging"
               - "s3:PutBucketVersioning"
@@ -150,6 +159,28 @@ Resources:
             Action:
               - "cloudformation:ListStackInstances"
             Resource: "*"
+  GuardDutyDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: Lambda-Enable-GuardDuty-DLQ
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  LambdaErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Lambda-Enable-GuardDuty-Errors
+      AlarmDescription: "Alarm when the GuardDuty enablement Lambda function encounters errors."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref LambdaEnableGuardDuty
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
   LifeCycleRuleGuardDuty:
     Type: AWS::Events::Rule
     Properties:
